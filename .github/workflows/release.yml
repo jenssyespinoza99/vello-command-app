@@ -22,7 +22,7 @@ jobs:
       matrix:
         include:
           - { os: windows-latest, name: windows, pack: "pack:win", file: "release/*.exe\nrelease/latest.yml" }
-          - { os: macos-latest, name: mac, pack: "pack:mac", file: "release/*.dmg" }
+          - { os: macos-15, name: mac, pack: "pack:mac", file: "release/*.dmg" }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
