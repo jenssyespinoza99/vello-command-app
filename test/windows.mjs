@@ -5,8 +5,9 @@ const mode = process.argv[2];
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 let failed = false;
 const check = (name, ok, more = "") => { failed ||= !ok; console.log(`${ok ? "PASS" : "FAIL"} ${name} ${more}`); };
+let last = "";
 const pages = async () => (await (await fetch("http://127.0.0.1:9222/json")).json()).filter((p) => p.type === "page");
-async function until(f, what, ms = 40000) { const end = Date.now() + ms; for (;;) { const v = await f().catch(() => null); if (v) return v; if (Date.now() > end) throw new Error(`timed out: ${what}`); await wait(500); } }
+async function until(f, what, ms = 40000) { const end = Date.now() + ms; for (;;) { const v = await f().catch((e) => { last = String(e.cause ?? e); return null; }); if (v) return v; if (Date.now() > end) throw new Error(`timed out: ${what} ${last}`); await wait(500); } }
 async function open() {
   const p = await until(async () => (await pages())[0], "app window");
   const ws = new WebSocket(p.webSocketDebuggerUrl); await new Promise((r) => { ws.onopen = r; });

@@ -24,13 +24,13 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
+        id: cache
         with:
           path: |
             ~/.cargo/registry
             windows/target
-          key: windows-${{ hashFiles('windows/Cargo.lock') }}-${{ github.run_number }}
-          restore-keys: windows-${{ hashFiles('windows/Cargo.lock') }}-
+          key: windows-${{ hashFiles('windows/Cargo.lock') }}
       - name: Make the installer
         shell: bash
         working-directory: windows
@@ -40,6 +40,13 @@ jobs:
           npx --yes @tauri-apps/cli@2.13.1 build --config "$(cygpath -m /tmp/version.json)"
           mkdir -p ../release && cp target/release/bundle/nsis/*-setup.exe ../release/Vello-Command-Setup.exe
           ls -l "target/release/"*.exe ../release
+      - uses: actions/cache/save@v4
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            windows/target
+          key: windows-${{ hashFiles('windows/Cargo.lock') }}
       - name: Replaces the first version, the way that version updates itself
         shell: pwsh
         run: |
@@ -73,9 +80,15 @@ jobs:
         shell: pwsh
         timeout-minutes: 6
         run: |
+          # Lets the check see into the window. Only set on this test PC, never in the app.
           $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--remote-debugging-port=9222'
+          $k = 'HKCU:\Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'; New-Item $k -Force | Out-Null
+          Set-ItemProperty $k -Name '*' -Value '--remote-debugging-port=9222'
+          Start-Sleep 5; Get-Process msedgewebview2 -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2
           $exe = "$env:LOCALAPPDATA\Vello Command\Vello Command.exe"; $hosts = "$env:WINDIR\System32\drivers\etc\hosts"
-          Start-Process $exe; node test/windows.mjs online; $a = $LASTEXITCODE
+          Start-Process $exe; Start-Sleep 6
+          Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" | Where-Object CommandLine -notmatch '--type=' | ForEach-Object { "Engine: $($_.CommandLine)" }
+          node test/windows.mjs online; $a = $LASTEXITCODE
           Stop-Process -Name 'Vello Command' -Force; Start-Sleep 4
           $before = Get-Content $hosts -Raw
           Add-Content $hosts "`n127.0.0.1 vello-command-ivte.vercel.app"; ipconfig /flushdns | Out-Null
