@@ -9,6 +9,6 @@ It uses the browser engine the computer already has (WebView2 on Windows, WebKit
 - `ui/`: the start and offline screens.
 - `test/`: what the installed Windows app is checked against.
 
-Every push to `main` builds, installs and checks both apps on a real PC and a real Mac, then puts them on the Releases page.
+Every push to `main` builds, installs and checks the Windows app on a real PC, then releases it with the Mac installer from `mac/ready/`. After a change in `mac/`, build and check it on a Mac with `mac/build.sh <version>` and `mac/check.sh`, and put the new file and its version number in `mac/ready/`.
 
 There are no keys, passwords or company data in this project or in the app. Sign-in happens on the site.

@@ -1,7 +1,8 @@
 name: Build and release the app
 
-# Every push builds the Windows and Mac apps, installs and opens them on a real PC and a real Mac, checks them against
-# the live site, and only then puts them on the Releases page.
+# Every push builds the Windows app, installs and opens it on a real PC, checks it against the live site, and only then
+# puts it on the Releases page, together with the Mac installer in mac/ready (already built with mac/build.sh and checked
+# with mac/check.sh on a real Mac, because GitHub rarely hands this project one).
 on:
   push:
     branches: [main]
@@ -81,14 +82,13 @@ jobs:
         timeout-minutes: 6
         run: |
           # Lets the check see into the window. Only set on this test PC, never in the app.
-          $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--remote-debugging-port=9222'
-          $k = 'HKCU:\Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'; New-Item $k -Force | Out-Null
+          $k = 'HKLM:\Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'; New-Item $k -Force | Out-Null
           Set-ItemProperty $k -Name '*' -Value '--remote-debugging-port=9222'
           Start-Sleep 5; Get-Process msedgewebview2 -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2
           $exe = "$env:LOCALAPPDATA\Vello Command\Vello Command.exe"; $hosts = "$env:WINDIR\System32\drivers\etc\hosts"
           Start-Process $exe; Start-Sleep 6
           Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" | Where-Object CommandLine -notmatch '--type=' | ForEach-Object { "Engine: $($_.CommandLine)" }
-          node test/windows.mjs online; $a = $LASTEXITCODE
+          node test/windows.mjs online; $a = $LASTEXITCODE; if ($a) { exit 1 }
           Stop-Process -Name 'Vello Command' -Force; Start-Sleep 4
           $before = Get-Content $hosts -Raw
           Add-Content $hosts "`n127.0.0.1 vello-command-ivte.vercel.app"; ipconfig /flushdns | Out-Null
@@ -105,20 +105,8 @@ jobs:
       - uses: actions/upload-artifact@v4
         with: { name: installer-windows, path: "release/*", if-no-files-found: error }
 
-  mac:
-    runs-on: macos-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - name: Make the installer
-        run: mac/build.sh "$VERSION"
-      - name: Install it the way a person would, open it, and look at it
-        run: mac/check.sh
-      - uses: actions/upload-artifact@v4
-        with: { name: installer-mac, path: release/Vello-Command.dmg, if-no-files-found: error }
-
   release:
-    needs: [windows, mac]
+    needs: windows
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -126,12 +114,14 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with: { pattern: "installer-*", merge-multiple: true, path: files }
+      - run: cp mac/ready/* files/
       - name: Put both installers on the Releases page
         run: |
           TAG="v$VERSION"; ls -la files
-          test -f files/Vello-Command-Setup.exe && test -f files/Vello-Command.dmg && test -f files/latest.yml
+          test -f files/Vello-Command-Setup.exe && test -f files/Vello-Command.dmg && test -f files/mac-version.txt && test -f files/latest.yml
           # Stays a draft until every file is up, so the download links never point at a half-finished version.
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "Vello Command app $VERSION" --notes "Windows: Vello-Command-Setup.exe. Mac: Vello-Command.dmg."
           gh release upload "$TAG" files/* --clobber
