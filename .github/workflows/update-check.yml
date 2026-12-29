@@ -1,0 +1,36 @@
+name: Check that the Windows app updates itself
+
+# Installs a copy that thinks it is older, lets it find the newest release by itself, says yes, and looks at what is installed after.
+on: workflow_dispatch
+
+permissions: { contents: read }
+
+jobs:
+  update:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            windows/target
+          key: windows-${{ hashFiles('windows/Cargo.lock') }}
+      - shell: bash
+        working-directory: windows
+        run: |
+          rm -rf target/release/bundle; printf '{"version":"1.0.9"}' > /tmp/version.json
+          npx --yes @tauri-apps/cli@2.13.1 build --config "$(cygpath -m /tmp/version.json)" 2>&1 | tail -3
+      - shell: pwsh
+        run: |
+          Add-Type 'using System;using System.Runtime.InteropServices;public class U{[DllImport("user32.dll",CharSet=CharSet.Unicode)]public static extern IntPtr FindWindow(string c,string t);[DllImport("user32.dll")]public static extern bool PostMessage(IntPtr h,uint m,IntPtr w,IntPtr l);}'
+          function Version { (Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\* | Where-Object DisplayName -eq 'Vello Command').DisplayVersion }
+          Start-Process (Get-ChildItem windows\target\release\bundle\nsis\*-setup.exe).FullName -ArgumentList '/S' -Wait
+          "Installed: $(Version)"; Start-Process "$env:LOCALAPPDATA\Vello Command\Vello Command.exe"
+          $box = [IntPtr]::Zero; for ($i = 0; $i -lt 60 -and $box -eq [IntPtr]::Zero; $i++) { Start-Sleep 1; $box = [U]::FindWindow('#32770', 'Vello Command') }
+          "Asked after $i seconds: $($box -ne [IntPtr]::Zero)"; if ($box -eq [IntPtr]::Zero) { exit 1 }
+          [U]::PostMessage($box, 0x111, [IntPtr]6, [IntPtr]::Zero) | Out-Null
+          Start-Sleep 20; $now = Version; $run = Get-Process 'Vello Command' -ErrorAction SilentlyContinue
+          "After: $now, reopened: $([bool]$run) $($run.MainWindowTitle)"
+          if ($now -eq '1.0.9' -or -not $run) { exit 1 }
