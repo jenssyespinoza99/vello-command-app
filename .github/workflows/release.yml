@@ -1,0 +1,111 @@
+name: Build and release the app
+
+# Every push opens the app on a real Windows PC and a real Mac and checks it, makes the installers,
+# installs and opens them, and only then puts them on the Releases page.
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: true
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, name: windows, pack: "pack:win", file: "release/*.exe\nrelease/latest.yml" }
+          - { os: macos-latest, name: mac, pack: "pack:mac", file: "release/*.dmg" }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci
+      - name: Number this version (1.0.<build number>)
+        shell: bash
+        run: npm version "1.0.${{ github.run_number }}" --no-git-tag-version
+      - name: Open the app and check it against the live site
+        run: npm run smoke
+        timeout-minutes: 3
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: check-${{ matrix.name }}
+          path: smoke
+          retention-days: 14
+      - name: Make the installer
+        run: npm run ${{ matrix.pack }}
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+      - name: Only the app's own files went in, and self-update is there (Windows)
+        if: matrix.name == 'windows'
+        shell: bash
+        run: |
+          npx asar list release/win-unpacked/resources/app.asar | tr '\\' '/' > files.txt
+          grep -v '^/node_modules' files.txt
+          grep -q '^/node_modules/electron-updater/package.json' files.txt
+          cat release/latest.yml
+      - name: Install it the way a person would, and open it (Windows)
+        if: matrix.name == 'windows'
+        shell: pwsh
+        run: |
+          $setup = (Get-Item release/*.exe)[0].FullName
+          Start-Process $setup -ArgumentList '/S' -Wait
+          $exe = Get-ChildItem "$env:LOCALAPPDATA\Programs" -Recurse -Filter 'Vello Command.exe' | Select-Object -First 1 -ExpandProperty FullName
+          "Installed at $exe"
+          Start-Process $exe; Start-Sleep 12
+          $p = Get-Process 'Vello Command' -ErrorAction SilentlyContinue
+          "Running: $($p.Count) processes, window title: $(($p | Where-Object MainWindowTitle).MainWindowTitle)"
+          Test-Path "$([Environment]::GetFolderPath('Desktop'))\Vello Command.lnk"
+          if (-not ($p | Where-Object MainWindowTitle)) { exit 1 }
+      - name: Install it the way a person would, and open it (Mac)
+        if: matrix.name == 'mac'
+        run: |
+          hdiutil attach -nobrowse -mountpoint /tmp/vc release/*.dmg >/dev/null
+          cp -R "/tmp/vc/Vello Command.app" /Applications/
+          codesign --verify --deep --strict "/Applications/Vello Command.app" && echo "Signature intact"
+          lipo -archs "/Applications/Vello Command.app/Contents/MacOS/Vello Command"
+          open -a "/Applications/Vello Command.app"; sleep 12
+          pgrep -fl "Vello Command.app/Contents/MacOS" || exit 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-${{ matrix.name }}
+          path: ${{ matrix.file }}
+          if-no-files-found: error
+          retention-days: 90
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: installer-*
+          merge-multiple: true
+          path: files
+      - name: Put both installers on the Releases page
+        run: |
+          TAG="v1.0.${{ github.run_number }}"
+          ls -la files
+          test -f files/Vello-Command-Setup.exe && test -f files/Vello-Command.dmg && test -f files/latest.yml
+          # Stays a draft until every file is up, so the download links never point at a half-finished version.
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "Vello Command app 1.0.${{ github.run_number }}" --notes "Windows: Vello-Command-Setup.exe. Mac: Vello-Command.dmg."
+          gh release upload "$TAG" files/* --clobber
+          gh release edit "$TAG" --draft=false --latest

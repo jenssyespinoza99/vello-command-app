@@ -1,0 +1,48 @@
+appId: com.jenssy.vellocommand
+productName: Vello Command
+copyright: © Jenssy Espinoza
+directories:
+  output: release
+  buildResources: build
+files:
+  - main.js
+  - offline.html
+  - package.json
+# Closes the ways someone could run other code through the installed app.
+electronFuses:
+  runAsNode: false
+  enableNodeOptionsEnvironmentVariable: false
+  enableNodeCliInspectArguments: false
+  enableEmbeddedAsarIntegrityValidation: true
+  onlyLoadAppFromAsar: true
+  resetAdHocDarwinSignature: true
+# Lets the Windows app find new versions here. Installers keep the same name, so the download links never change.
+publish:
+  provider: github
+  owner: jenssyespinoza99
+  repo: vello-command-app
+win:
+  target:
+    - target: nsis
+      arch: [x64]
+  icon: build/icon.png
+  artifactName: Vello-Command-Setup.${ext}
+nsis:
+  oneClick: true
+  perMachine: false
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Vello Command
+  runAfterFinish: true
+mac:
+  target:
+    - target: dmg
+      arch: [universal]
+  icon: build/icon-mac.png
+  category: public.app-category.business
+  artifactName: Vello-Command.${ext}
+  # No Apple developer account yet: signed for this Mac only, so Gatekeeper asks once on first open.
+  identity: "-"
+  hardenedRuntime: false
+  extendInfo:
+    NSMicrophoneUsageDescription: Vello Command uses the microphone when you talk to Mr. V or the Assistant.
