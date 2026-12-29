@@ -4,15 +4,17 @@
 
 use base64::Engine;
 use sha2::{Digest, Sha512};
-use std::{io::Read, os::windows::process::CommandExt, process::Command, time::Duration};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::{cell::Cell, io::Read, os::windows::process::CommandExt, process::Command, rc::Rc, time::Duration};
 use tauri::webview::{Color, NewWindowResponse, PermissionKind, PermissionResponse};
 use tauri::{AppHandle, Manager, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_window_state::StateFlags;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    ICoreWebView2Settings2, COREWEBVIEW2_WEB_ERROR_STATUS, COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED,
-    COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED, COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE,
+    ICoreWebView2Settings2, COREWEBVIEW2_WEB_ERROR_STATUS, COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED,
+    COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED, COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED,
+    COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE,
 };
-use webview2_com::NavigationCompletedEventHandler;
+use webview2_com::{NavigationCompletedEventHandler, NavigationStartingEventHandler};
 use windows::core::{w, Interface, BOOL, HSTRING, PWSTR};
 use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_ICONINFORMATION, MB_SETFOREGROUND, MB_YESNO};
 
@@ -70,9 +72,9 @@ fn open_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
             _ => PermissionResponse::Deny,
         })
         .build()?;
-    let version = app.package_info().version.to_string();
+    let handle = app.clone();
     win.with_webview(move |view| {
-        if let Err(e) = unsafe { prepare(view.controller(), &version) } {
+        if let Err(e) = unsafe { prepare(view.controller(), handle) } {
             eprintln!("webview: {e}");
         }
     })?;
@@ -80,17 +82,30 @@ fn open_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
 }
 
 /// Lets the site recognize the app, opens the site once the start screen is up, and shows the offline screen when a page of the site can't be reached.
-unsafe fn prepare(controller: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller, version: &str) -> windows::core::Result<()> {
+unsafe fn prepare(controller: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller, app: AppHandle) -> windows::core::Result<()> {
     let core = controller.CoreWebView2()?;
     let settings: ICoreWebView2Settings2 = core.Settings()?.cast()?;
     let mut agent = PWSTR::null();
     settings.UserAgent(&mut agent)?;
     let agent = webview2_com::take_pwstr(agent);
-    settings.SetUserAgent(&HSTRING::from(format!("{agent} VelloCommandApp/{version}")))?;
+    settings.SetUserAgent(&HSTRING::from(format!("{agent} VelloCommandApp/{}", app.package_info().version)))?;
 
     let mut token = 0;
+    let newest = Rc::new(Cell::new(0u64));
+    let started = newest.clone();
+    core.add_NavigationStarting(
+        &NavigationStartingEventHandler::create(Box::new(move |_, args| {
+            if let Some(args) = args {
+                let mut id = 0;
+                args.NavigationId(&mut id)?;
+                started.set(id);
+            }
+            Ok(())
+        })),
+        &mut token,
+    )?;
     core.add_NavigationCompleted(
-        &NavigationCompletedEventHandler::create(Box::new(|core, args| {
+        &NavigationCompletedEventHandler::create(Box::new(move |core, args| {
             let (Some(core), Some(args)) = (core, args) else { return Ok(()) };
             let mut at = PWSTR::null();
             core.Source(&mut at)?;
@@ -98,18 +113,30 @@ unsafe fn prepare(controller: webview2_com::Microsoft::Web::WebView2::Win32::ICo
             if at.ends_with("/start.html") {
                 return core.Navigate(&HSTRING::from(SITE));
             }
-            let (mut ok, mut why) = (BOOL::default(), COREWEBVIEW2_WEB_ERROR_STATUS::default());
+            let (mut ok, mut why, mut id) = (BOOL::default(), COREWEBVIEW2_WEB_ERROR_STATUS::default(), 0);
             args.IsSuccess(&mut ok)?;
             args.WebErrorStatus(&mut why)?;
-            let no_connection = (COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE.0..=COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED.0).contains(&why.0)
-                && why != COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED; // that one is a page replaced by a newer one
-            if ok.as_bool() || !no_connection {
+            args.NavigationId(&mut id)?;
+            // A page that was stopped, or replaced by a newer one, isn't a lost connection.
+            if ok.as_bool() || id != newest.get() || why == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED {
                 return Ok(());
             }
             let Some(back) = Url::parse(&at).ok().filter(is_site) else { return Ok(()) };
-            let mut page = Url::parse(OFFLINE).expect("own page");
+            let mut page = Url::parse(&format!("{OFFLINE}?why={}", why.0)).expect("own page");
             page.set_fragment(Some(back.as_str()));
-            core.Navigate(&HSTRING::from(page.as_str()))
+            let lost = (COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE.0..=COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED.0).contains(&why.0);
+            if lost && why != COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED {
+                return core.Navigate(&HSTRING::from(page.as_str()));
+            }
+            // Not clear from the code alone (a download ends a page load this way too), so see if the site can be reached.
+            let app = app.clone();
+            std::thread::spawn(move || {
+                let reachable = (HOST, 443).to_socket_addrs().is_ok_and(|mut all| all.any(|a| TcpStream::connect_timeout(&a, Duration::from_secs(5)).is_ok()));
+                if let (false, Some(w)) = (reachable, app.get_webview_window("main")) {
+                    let _ = w.navigate(page);
+                }
+            });
+            Ok(())
         })),
         &mut token,
     )
