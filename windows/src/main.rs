@@ -10,7 +10,7 @@ use tauri::{AppHandle, Manager, Url, WebviewUrl, WebviewWindow, WebviewWindowBui
 use tauri_plugin_window_state::StateFlags;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2Settings2, COREWEBVIEW2_WEB_ERROR_STATUS, COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED,
-    COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE,
+    COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED, COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE,
 };
 use webview2_com::NavigationCompletedEventHandler;
 use windows::core::{w, Interface, BOOL, HSTRING, PWSTR};
@@ -79,7 +79,7 @@ fn open_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     Ok(win)
 }
 
-/// Lets the site recognize the app, shows the offline screen when a page can't be reached, then opens the site.
+/// Lets the site recognize the app, opens the site once the start screen is up, and shows the offline screen when a page of the site can't be reached.
 unsafe fn prepare(controller: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller, version: &str) -> windows::core::Result<()> {
     let core = controller.CoreWebView2()?;
     let settings: ICoreWebView2Settings2 = core.Settings()?.cast()?;
@@ -92,24 +92,27 @@ unsafe fn prepare(controller: webview2_com::Microsoft::Web::WebView2::Win32::ICo
     core.add_NavigationCompleted(
         &NavigationCompletedEventHandler::create(Box::new(|core, args| {
             let (Some(core), Some(args)) = (core, args) else { return Ok(()) };
-            let (mut ok, mut why) = (BOOL::default(), COREWEBVIEW2_WEB_ERROR_STATUS::default());
-            args.IsSuccess(&mut ok)?;
-            args.WebErrorStatus(&mut why)?;
-            let no_connection = (COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE.0..=COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED.0).contains(&why.0);
-            if ok.as_bool() || !no_connection {
-                return Ok(());
-            }
             let mut at = PWSTR::null();
             core.Source(&mut at)?;
             let at = webview2_com::take_pwstr(at);
-            let back = Url::parse(&at).ok().filter(is_site).map_or(SITE.to_string(), String::from);
+            if at.ends_with("/start.html") {
+                return core.Navigate(&HSTRING::from(SITE));
+            }
+            let (mut ok, mut why) = (BOOL::default(), COREWEBVIEW2_WEB_ERROR_STATUS::default());
+            args.IsSuccess(&mut ok)?;
+            args.WebErrorStatus(&mut why)?;
+            let no_connection = (COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE.0..=COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED.0).contains(&why.0)
+                && why != COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED; // that one is a page replaced by a newer one
+            if ok.as_bool() || !no_connection {
+                return Ok(());
+            }
+            let Some(back) = Url::parse(&at).ok().filter(is_site) else { return Ok(()) };
             let mut page = Url::parse(OFFLINE).expect("own page");
-            page.set_fragment(Some(&back));
+            page.set_fragment(Some(back.as_str()));
             core.Navigate(&HSTRING::from(page.as_str()))
         })),
         &mut token,
-    )?;
-    core.Navigate(&HSTRING::from(SITE))
+    )
 }
 
 // ---------- new versions of the app itself (rare: site changes never need one) ----------
@@ -172,10 +175,13 @@ fn main() {
         }))
         .plugin(tauri_plugin_window_state::Builder::default().with_state_flags(keep).build())
         .setup(|app| {
-            open_window(app.handle())?;
+            let win = open_window(app.handle())?;
             let handle = app.handle().clone();
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_secs(10));
+                if win.url().is_ok_and(|u| u.path() == "/start.html") {
+                    let _ = win.navigate(Url::parse(SITE).expect("site")); // the start screen never reported in
+                }
                 while update(&handle) != Some(true) {
                     std::thread::sleep(Duration::from_secs(6 * 60 * 60));
                 }
