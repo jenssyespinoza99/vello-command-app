@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 V="$1"; APP="release/dmg/Vello Command.app"
 rm -rf release/dmg release/icon.iconset; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" release/icon.iconset
-for a in arm64 x86_64; do swiftc -Osize -whole-module-optimization -target "$a-apple-macos12.0" mac/main.swift -o "release/vc-$a"; done
+for a in arm64 x86_64; do swiftc -Osize -whole-module-optimization -target "$a-apple-macos12.3" mac/main.swift -o "release/vc-$a"; done
 lipo -create release/vc-arm64 release/vc-x86_64 -output "$APP/Contents/MacOS/Vello Command"
 strip -x "$APP/Contents/MacOS/Vello Command"
 for s in 16 32 128 256 512; do

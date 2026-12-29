@@ -8,7 +8,7 @@ import WebKit
 let host = "vello-command-ivte.vercel.app"
 let site = URL(string: "https://\(host)/")!
 let releases = "jenssyespinoza99/vello-command-app" // where new versions of the app itself come from
-let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0"
+let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0"
 let black = NSColor(srgbRed: 10 / 255, green: 10 / 255, blue: 10 / 255, alpha: 1)
 
 func isSite(_ u: URL?) -> Bool { u?.scheme == "https" && u?.host == host && u?.port == nil }
@@ -70,7 +70,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigation
     func openMain() {
         if let main { main.makeKeyAndOrderFront(nil); return }
         let c = WKWebViewConfiguration()
-        c.applicationNameForUserAgent = "Version/17.0 Safari/605.1.15 VelloCommandApp/\(version)" // the site recognizes the app by the last part
+        c.applicationNameForUserAgent = "Version/17.0 Safari/605.1.15 VelloCommandApp/\(appVersion)" // the site recognizes the app by the last part
         c.preferences.isElementFullscreenEnabled = true
         c.mediaTypesRequiringUserActionForPlayback = []
         c.userContentController.addUserScript(WKUserScript(source: alerts, injectionTime: .atDocumentStart, forMainFrameOnly: true))
@@ -204,7 +204,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigation
         URLSession.shared.dataTask(with: URL(string: "https://api.github.com/repos/\(releases)/releases/latest")!) { data, _, _ in
             guard let data, let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any], let tag = j["tag_name"] as? String else { return }
             DispatchQueue.main.async {
-                guard !self.asked, self.newer(String(tag.drop { $0 == "v" }), than: version) else { return }
+                guard !self.asked, self.newer(String(tag.drop { $0 == "v" }), than: appVersion) else { return }
                 self.asked = true
                 // The app isn't signed by Apple yet, so it can't replace itself: offer the download.
                 let a = NSAlert()
