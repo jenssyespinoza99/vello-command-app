@@ -4,8 +4,9 @@
 <meta charset="utf-8">
 <title>Vello Command</title>
 <style>
-  html { color-scheme: dark; }
-  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0a0a0a; }
+  :root { color-scheme: dark; --back: #0a0a0a; }
+  @media (prefers-color-scheme: light) { :root { color-scheme: light; --back: #f5f2ea; } }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: var(--back); }
   img { height: 44px; width: auto; }
 </style>
 </head>

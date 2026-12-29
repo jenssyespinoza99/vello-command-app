@@ -5,12 +5,12 @@
 use base64::Engine;
 use sha2::{Digest, Sha512};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::{cell::Cell, io::Read, os::windows::process::CommandExt, process::Command, rc::Rc, time::Duration};
+use std::{cell::Cell, io::Read, os::windows::process::CommandExt, process::Command, rc::Rc, sync::Mutex, time::Duration};
 use tauri::webview::{Color, NewWindowResponse, PermissionKind, PermissionResponse};
 use tauri::{AppHandle, Manager, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_window_state::StateFlags;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    ICoreWebView2Settings2, COREWEBVIEW2_WEB_ERROR_STATUS, COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED,
+    ICoreWebView2, ICoreWebView2Settings2, ICoreWebView2_13, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT, COREWEBVIEW2_WEB_ERROR_STATUS, COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED,
     COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED, COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED,
     COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE,
 };
@@ -22,6 +22,9 @@ const HOST: &str = "vello-command-ivte.vercel.app";
 const SITE: &str = "https://vello-command-ivte.vercel.app/";
 const RELEASE: &str = "https://github.com/jenssyespinoza99/vello-command-app/releases/latest/download"; // where new versions of the app itself come from
 const OFFLINE: &str = "http://tauri.localhost/offline.html";
+
+const NIGHT: Color = Color(10, 10, 10, 255); // the site's own background, so nothing flashes
+const DAY: Color = Color(245, 242, 234, 255);
 
 fn is_site(u: &Url) -> bool {
     u.scheme() == "https" && u.host_str() == Some(HOST) && u.port().is_none()
@@ -40,15 +43,42 @@ fn open_outside(u: &Url) {
     }
 }
 
+// ---------- day and night: the site has the switch, the app's frame and its own two pages follow ----------
+
+fn day_file(app: &AppHandle) -> Option<std::path::PathBuf> {
+    Some(app.path().app_local_data_dir().ok()?.join("day"))
+}
+fn is_day(app: &AppHandle) -> bool {
+    day_file(app).is_some_and(|f| f.exists())
+}
+fn colors(day: bool) -> (Option<tauri::Theme>, Color) {
+    if day { (Some(tauri::Theme::Light), DAY) } else { (Some(tauri::Theme::Dark), NIGHT) }
+}
+unsafe fn page_colors(core: &ICoreWebView2, day: bool) -> windows::core::Result<()> {
+    core.cast::<ICoreWebView2_13>()?.Profile()?.SetPreferredColorScheme(if day { COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT } else { COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK })
+}
+fn set_day(app: &AppHandle, day: bool) {
+    if let Some(f) = day_file(app) {
+        let _ = f.parent().map(std::fs::create_dir_all);
+        let _ = if day { std::fs::write(f, "") } else { std::fs::remove_file(f) };
+    }
+    if let Some(w) = app.get_webview_window("main") {
+        let (theme, back) = colors(day);
+        let _ = w.set_theme(theme);
+        let _ = w.set_background_color(Some(back));
+    }
+}
+
 fn open_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
+    let (theme, back) = colors(is_day(app));
     let win = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("start.html".into()))
         .title("Vello Command")
         .inner_size(1440.0, 900.0)
         .min_inner_size(420.0, 600.0)
         .center()
         .prevent_overflow()
-        .theme(Some(tauri::Theme::Dark))
-        .background_color(Color(10, 10, 10, 255))
+        .theme(theme)
+        .background_color(back)
         .zoom_hotkeys_enabled(true)
         .disable_drag_drop_handler() // lets people drop files into Vello Chat
         .on_navigation(|u| {
@@ -90,7 +120,41 @@ unsafe fn prepare(controller: webview2_com::Microsoft::Web::WebView2::Win32::ICo
     let agent = webview2_com::take_pwstr(agent);
     settings.SetUserAgent(&HSTRING::from(format!("{agent} VelloCommandApp/{}", app.package_info().version)))?;
 
+    page_colors(&core, is_day(&app))?;
+
     let mut token = 0;
+    let asked = app.clone();
+    core.add_FrameNavigationStarting(
+        &NavigationStartingEventHandler::create(Box::new(move |core, args| {
+            let (Some(core), Some(args)) = (core, args) else { return Ok(()) };
+            let (mut to, mut at) = (PWSTR::null(), PWSTR::null());
+            args.Uri(&mut to)?;
+            let to = webview2_com::take_pwstr(to);
+            // The site asks for one of three things by opening one of these addresses in a hidden frame. Nothing is loaded.
+            let Some(what) = to.strip_prefix("vello-app://") else { return Ok(()) };
+            args.SetCancel(true)?;
+            core.Source(&mut at)?;
+            if !Url::parse(&webview2_com::take_pwstr(at)).is_ok_and(|u| is_site(&u)) {
+                return Ok(());
+            }
+            let app = asked.clone();
+            match what.trim_end_matches('/') {
+                "day" | "night" => {
+                    let day = what.starts_with("day");
+                    if day != is_day(&app) {
+                        page_colors(&core, day)?;
+                        std::thread::spawn(move || set_day(&app, day));
+                    }
+                }
+                "check" => {
+                    std::thread::spawn(move || update(&app, true));
+                }
+                _ => {}
+            }
+            Ok(())
+        })),
+        &mut token,
+    )?;
     let newest = Rc::new(Cell::new(0u64));
     let started = newest.clone();
     core.add_NavigationStarting(
@@ -161,14 +225,41 @@ fn number(v: &str) -> Option<[u32; 3]> {
     p.try_into().ok()
 }
 
-/// Downloads a newer version in the background, checks it arrived whole, and asks before restarting. True once it has asked.
-fn update(app: &AppHandle) -> Option<bool> {
+/// Tells the site how a check for updates is going (it asked with "vello-app://check").
+fn tell(app: &AppHandle, how: &str) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.eval(format!("window.dispatchEvent(new CustomEvent('vello-app', {{ detail: '{how}' }}))"));
+    }
+}
+
+static LOOKING: Mutex<()> = Mutex::new(()); // one look at a time
+
+/// Looks for a newer version, by itself or because someone pressed "Check for updates". True once it has asked to restart.
+fn update(app: &AppHandle, by_hand: bool) -> Option<bool> {
+    let Ok(_one) = LOOKING.try_lock() else {
+        if by_hand {
+            tell(app, "downloading");
+        }
+        return Some(false);
+    };
+    let found = look(app, by_hand);
+    if by_hand && found != Some(true) {
+        tell(app, if found.is_none() { "failed" } else { "latest" });
+    }
+    found
+}
+
+/// Downloads a newer version in the background, checks it arrived whole, and asks before restarting.
+fn look(app: &AppHandle, by_hand: bool) -> Option<bool> {
     let list = String::from_utf8(fetch("latest.yml", 64 * 1024)?).ok()?;
     let read = |key: &str| list.lines().find_map(|l| l.strip_prefix(key)).map(|v| v.trim().trim_matches(['\'', '"']).to_string());
     let (version, sum) = (read("version:")?, read("sha512:")?);
     let now = app.package_info().version.to_string();
     if number(&version)? <= number(&now)? {
         return Some(false);
+    }
+    if by_hand {
+        tell(app, "downloading");
     }
     let setup = fetch("Vello-Command-Setup.exe", 400 * 1024 * 1024)?;
     if base64::engine::general_purpose::STANDARD.encode(Sha512::digest(&setup)) != sum {
@@ -178,6 +269,7 @@ fn update(app: &AppHandle) -> Option<bool> {
     std::fs::create_dir_all(&dir).ok()?;
     let file = dir.join("Vello-Command-Setup.exe");
     std::fs::write(&file, setup).ok()?;
+    tell(app, "ready");
     let yes = unsafe {
         MessageBoxW(None, w!("A new version of the app is ready. It takes a few seconds and reopens by itself.\n\nRestart now?"), w!("Vello Command"), MB_YESNO | MB_ICONINFORMATION | MB_SETFOREGROUND)
     } == IDYES;
@@ -209,7 +301,7 @@ fn main() {
                 if win.url().is_ok_and(|u| u.path() == "/start.html") {
                     let _ = win.navigate(Url::parse(SITE).expect("site")); // the start screen never reported in
                 }
-                while update(&handle) != Some(true) {
+                while update(&handle, false) != Some(true) {
                     std::thread::sleep(Duration::from_secs(6 * 60 * 60));
                 }
             });

@@ -23,6 +23,7 @@ try {
   if (mode === "offline") {
     await until(async () => (await js("location.pathname")) === "/offline.html", "offline screen");
     await wait(500);
+    check("offline screen in day colors", (await js("getComputedStyle(document.body).backgroundColor")) === "rgb(245, 242, 234)", await js("getComputedStyle(document.body).backgroundColor"));
     check("offline screen", (await js("document.body.innerText")).includes("offline"), await js("location.href"));
     await shot("offline");
   } else {
@@ -39,6 +40,14 @@ try {
       check("alerts are allowed", (await js("Notification.permission")) === "granted" || (await js("Notification.requestPermission()")) === "granted");
       check("confirm questions exist", (await js("typeof window.confirm")) === "function");
       await shot("login");
+      const press = (label) => js(`[...document.querySelectorAll('button')].find((b) => (b.getAttribute('aria-label') || b.textContent).trim() === '${label}')?.click()`);
+      await press("Check for updates");
+      await until(() => js("document.body.innerText.includes('You have the newest version.')"), "an answer to Check for updates").catch(() => null);
+      check("check for updates answers", (await js("document.body.innerText")).includes("You have the newest version."), (await js("document.querySelector('[role=status]')?.innerText")) ?? "");
+      await press("Switch to day mode"); await wait(2000);
+      check("the frame follows day mode", await js("matchMedia('(prefers-color-scheme: light)').matches"));
+      check("the page stayed where it was", /\/login/.test(await js("location.href")));
+      await shot("day");
       await js("setTimeout(()=>{location.href='https://example.com/'},50)"); await wait(2500);
       check("other sites stay out of the app", /\/login/.test(await js("location.href")), await js("location.href"));
     }

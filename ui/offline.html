@@ -3,17 +3,17 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#0a0a0a">
 <title>Offline · Vello Command</title>
 <style>
-  html { color-scheme: dark; }
-  body { margin: 0; min-height: 100vh; min-height: 100dvh; display: grid; place-items: center; box-sizing: border-box; padding: 24px; background: #0a0a0a; color: #fafafa; font: 15px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, system-ui, sans-serif; -webkit-font-smoothing: antialiased; }
+  :root { color-scheme: dark; --back: #0a0a0a; --text: #fafafa; --soft: #a3a3a3; --gold: #d0a553; --on: #0f0f0f; }
+  @media (prefers-color-scheme: light) { :root { color-scheme: light; --back: #f5f2ea; --text: #211d17; --soft: #5f584e; --gold: #845815; --on: #fdfcf8; } }
+  body { margin: 0; min-height: 100vh; min-height: 100dvh; display: grid; place-items: center; box-sizing: border-box; padding: 24px; background: var(--back); color: var(--text); font: 15px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, system-ui, sans-serif; -webkit-font-smoothing: antialiased; }
   main { width: 100%; max-width: 340px; text-align: center; }
   img { height: 44px; width: auto; }
   h1 { margin: 20px 0 8px; font-size: 20px; font-weight: 600; letter-spacing: -0.01em; }
-  p { margin: 0 0 24px; color: #a3a3a3; }
-  button { height: 44px; width: 100%; border: 0; border-radius: 8px; background: #d0a553; color: #0f0f0f; font: inherit; font-weight: 500; cursor: pointer; }
-  button:focus-visible { outline: 2px solid #a3a3a3; outline-offset: 3px; }
+  p { margin: 0 0 24px; color: var(--soft); }
+  button { height: 44px; width: 100%; border: 0; border-radius: 8px; background: var(--gold); color: var(--on); font: inherit; font-weight: 500; cursor: pointer; }
+  button:focus-visible { outline: 2px solid var(--soft); outline-offset: 3px; }
 </style>
 </head>
 <body>

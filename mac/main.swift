@@ -9,7 +9,10 @@ let host = "vello-command-ivte.vercel.app"
 let site = URL(string: "https://\(host)/")!
 let releases = "jenssyespinoza99/vello-command-app" // where new versions of the app itself come from
 let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0"
-let black = NSColor(srgbRed: 10 / 255, green: 10 / 255, blue: 10 / 255, alpha: 1)
+// Day and night: the site has the switch, the app's frame and offline screen follow. The site's own background colors, so nothing flashes.
+let night = NSColor(srgbRed: 10 / 255, green: 10 / 255, blue: 10 / 255, alpha: 1)
+let daylight = NSColor(srgbRed: 245 / 255, green: 242 / 255, blue: 234 / 255, alpha: 1)
+var day: Bool { UserDefaults.standard.bool(forKey: "day") }
 
 func isSite(_ u: URL?) -> Bool { u?.scheme == "https" && u?.host == host && u?.port == nil }
 func isSiteFile(_ u: URL?) -> Bool { u?.scheme == "blob" && isSite(URL(string: String(u!.absoluteString.dropFirst(5)))) }
@@ -49,23 +52,38 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigation
         v.uiDelegate = self
         v.allowsBackForwardNavigationGestures = true
         v.allowsMagnification = true
-        v.underPageBackgroundColor = black
         v.setValue(false, forKey: "drawsBackground") // no white flash while a page loads
         return v
     }
     func makeWindow(_ v: WKWebView, _ size: NSSize) -> NSWindow {
         let w = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         w.title = "Vello Command"
-        w.backgroundColor = black
-        w.appearance = NSAppearance(named: .darkAqua)
         w.titlebarAppearsTransparent = true
         w.minSize = NSSize(width: 420, height: 600)
         w.collectionBehavior = .fullScreenPrimary
         w.isReleasedWhenClosed = false
         w.contentView = v
+        paint(w)
         w.delegate = self
         w.center()
         return w
+    }
+    func paint(_ w: NSWindow) {
+        w.backgroundColor = day ? daylight : night
+        w.appearance = NSAppearance(named: day ? .aqua : .darkAqua)
+        (w.contentView as? WKWebView)?.underPageBackgroundColor = w.backgroundColor
+    }
+    /// What the site can ask for, by opening vello-app://day, night or check in a hidden frame. Nothing is loaded.
+    func siteAsked(_ what: String?) {
+        switch what {
+        case "day", "night":
+            guard day != (what == "day") else { return }
+            UserDefaults.standard.set(what == "day", forKey: "day")
+            ([main].compactMap { $0 } + extra).forEach(paint)
+        case "check":
+            checkForUpdate { how in self.mainView?.evaluateJavaScript("window.dispatchEvent(new CustomEvent('vello-app', { detail: '\(how)' }))") }
+        default: break
+        }
     }
     func openMain() {
         if let main { main.makeKeyAndOrderFront(nil); return }
@@ -90,6 +108,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigation
     // ---------- where pages may go ----------
     func webView(_ v: WKWebView, decidePolicyFor a: WKNavigationAction, decisionHandler done: @escaping (WKNavigationActionPolicy) -> Void) {
         let u = a.request.url
+        if u?.scheme == "vello-app" { if isSite(v.url) { siteAsked(u?.host) }; return done(.cancel) }
         if a.shouldPerformDownload { return done(isSite(u) || isSiteFile(u) ? .download : .cancel) }
         if a.targetFrame?.isMainFrame == false || a.targetFrame == nil { return done(.allow) } // a new window is decided in createWebViewWith
         if isSite(u) || isSiteFile(u) || u?.isFileURL == true || u?.absoluteString == "about:blank" { return done(.allow) }
@@ -199,13 +218,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigation
         let x = a.split(separator: ".").compactMap { Int($0) }, y = b.split(separator: ".").compactMap { Int($0) }
         return x.count == 3 && y.count == 3 && y.lexicographicallyPrecedes(x)
     }
-    func checkForUpdate() {
-        guard !asked else { return }
-        URLSession.shared.dataTask(with: URL(string: "https://github.com/\(releases)/releases/latest/download/mac-version.txt")!) { data, r, _ in
-            guard let data, (r as? HTTPURLResponse)?.statusCode == 200, let latest = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
+    /// By itself it asks once and stays quiet otherwise. With say (someone pressed the button), it always answers.
+    func checkForUpdate(_ say: ((String) -> Void)? = nil) {
+        guard say != nil || !asked else { return }
+        URLSession.shared.dataTask(with: URLRequest(url: URL(string: "https://github.com/\(releases)/releases/latest/download/mac-version.txt")!, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 25)) { data, r, _ in
+            guard let data, (r as? HTTPURLResponse)?.statusCode == 200, let latest = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) else { DispatchQueue.main.async { say?("failed") }; return }
             DispatchQueue.main.async {
-                guard !self.asked, self.newer(latest, than: appVersion) else { return }
+                guard self.newer(latest, than: appVersion) else { say?("latest"); return }
+                guard say != nil || !self.asked else { return }
                 self.asked = true
+                say?("ready")
                 // The app isn't signed by Apple yet, so it can't replace itself: offer the download.
                 let a = NSAlert()
                 a.messageText = "A new version of the app is ready."
@@ -217,6 +239,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigation
     }
 
     // ---------- menus and start ----------
+    @objc func checkFromMenu() {
+        checkForUpdate { how in
+            guard how != "ready" else { return } // that one asks its own question
+            let a = NSAlert()
+            a.messageText = how == "latest" ? "You have the newest version." : "Couldn’t check for updates."
+            a.informativeText = how == "latest" ? "Vello Command \(appVersion)" : "See if you’re online, then try again."
+            a.runModal()
+        }
+    }
     @objc func goHome() { openMain(); mainView?.load(URLRequest(url: site)) }
     @objc func goBack() { (NSApp.keyWindow?.contentView as? WKWebView)?.goBack() }
     @objc func goForward() { (NSApp.keyWindow?.contentView as? WKWebView)?.goForward() }
@@ -230,7 +261,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigation
         func menu(_ title: String, _ items: [NSMenuItem]) { let m = NSMenu(title: title); items.forEach(m.addItem); let i = NSMenuItem(); i.submenu = m; bar.addItem(i) }
         func item(_ t: String, _ a: Selector?, _ k: String = "", _ mods: NSEvent.ModifierFlags = .command) -> NSMenuItem { let i = NSMenuItem(title: t, action: a, keyEquivalent: k); i.keyEquivalentModifierMask = mods; return i }
         menu("Vello Command", [
-            item("About Vello Command", #selector(NSApplication.orderFrontStandardAboutPanel(_:))), .separator(),
+            item("About Vello Command", #selector(NSApplication.orderFrontStandardAboutPanel(_:))), item("Check for Updates…", #selector(checkFromMenu)), .separator(),
             item("Hide Vello Command", #selector(NSApplication.hide(_:)), "h"), item("Hide Others", #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option]), .separator(),
             item("Quit Vello Command", #selector(NSApplication.terminate(_:)), "q")])
         menu("Edit", [
