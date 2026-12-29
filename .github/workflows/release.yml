@@ -1,7 +1,7 @@
 name: Build and release the app
 
-# Every push opens the app on a real Windows PC and a real Mac and checks it, makes the installers,
-# installs and opens them, and only then puts them on the Releases page.
+# Every push builds the Windows and Mac apps, installs and opens them on a real PC and a real Mac, checks them against
+# the live site, and only then puts them on the Releases page.
 on:
   push:
     branches: [main]
@@ -15,79 +15,109 @@ concurrency:
   group: release
   cancel-in-progress: true
 
+env:
+  VERSION: 1.1.${{ github.run_number }}
+
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: windows-latest, name: windows, pack: "pack:win", file: "release/*.exe\nrelease/latest.yml" }
-          - { os: macos-latest, name: mac, pack: "pack:mac", file: "release/*.dmg" }
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/cache@v4
         with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: package-lock.json
-      - run: npm ci
-      - name: Number this version (1.0.<build number>)
-        shell: bash
-        run: npm version "1.0.${{ github.run_number }}" --no-git-tag-version
-      - name: Open the app and check it against the live site
-        run: npm run smoke
-        timeout-minutes: 3
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: check-${{ matrix.name }}
-          path: smoke
-          retention-days: 14
+          path: |
+            ~/.cargo/registry
+            windows/target
+          key: windows-${{ hashFiles('windows/Cargo.lock') }}-${{ github.run_number }}
+          restore-keys: windows-${{ hashFiles('windows/Cargo.lock') }}-
       - name: Make the installer
-        run: npm run ${{ matrix.pack }}
-        env:
-          CSC_IDENTITY_AUTO_DISCOVERY: "false"
-      - name: Only the app's own files went in, and self-update is there (Windows)
-        if: matrix.name == 'windows'
         shell: bash
+        working-directory: windows
         run: |
-          npx asar list release/win-unpacked/resources/app.asar | tr '\\' '/' > files.txt
-          grep -v '^/node_modules' files.txt
-          grep -q '^/node_modules/electron-updater/package.json' files.txt
-          cat release/latest.yml
-      - name: Install it the way a person would, and open it (Windows)
-        if: matrix.name == 'windows'
+          rm -rf target/release/bundle
+          printf '{"version":"%s"}' "$VERSION" > /tmp/version.json
+          npx --yes @tauri-apps/cli@2.13.1 build --config "$(cygpath -m /tmp/version.json)"
+          mkdir -p ../release && cp target/release/bundle/nsis/*-setup.exe ../release/Vello-Command-Setup.exe
+          ls -l "target/release/"*.exe ../release
+      - name: Replaces the first version, the way that version updates itself
         shell: pwsh
         run: |
-          $setup = (Get-Item release/*.exe)[0].FullName
-          Start-Process $setup -ArgumentList '/S' -Wait
-          $exe = Get-ChildItem "$env:LOCALAPPDATA\Programs" -Recurse -Filter 'Vello Command.exe' | Select-Object -First 1 -ExpandProperty FullName
-          "Installed at $exe"
-          Start-Process $exe; Start-Sleep 12
-          $p = Get-Process 'Vello Command' -ErrorAction SilentlyContinue
-          "Running: $($p.Count) processes, window title: $(($p | Where-Object MainWindowTitle).MainWindowTitle)"
-          Test-Path "$([Environment]::GetFolderPath('Desktop'))\Vello Command.lnk"
-          if (-not ($p | Where-Object MainWindowTitle)) { exit 1 }
-      - name: Install it the way a person would, and open it (Mac)
-        if: matrix.name == 'mac'
+          Invoke-WebRequest "https://github.com/$env:GITHUB_REPOSITORY/releases/download/v1.0.2/Vello-Command-Setup.exe" -OutFile old.exe
+          Start-Process .\old.exe -ArgumentList '/S' -Wait
+          $old = Get-ChildItem "$env:LOCALAPPDATA\Programs" -Recurse -Filter 'Vello Command.exe' | Select-Object -First 1 -ExpandProperty FullName
+          "Old one at $old"; if (-not $old) { exit 1 }
+          $p = Start-Process (Get-Item release\Vello-Command-Setup.exe).FullName -ArgumentList '--updated','/S','--force-run' -PassThru
+          if (-not $p.WaitForExit(120000)) { "still installing"; exit 1 }
+          Start-Sleep 10
+          $new = "$env:LOCALAPPDATA\Vello Command\Vello Command.exe"
+          "Old one gone: $(-not (Test-Path $old))"; "New one there: $(Test-Path $new)"
+          $run = Get-Process 'Vello Command' -ErrorAction SilentlyContinue; "Reopened: $($run.Path) $($run.MainWindowTitle)"
+          "Desktop shortcut: $((New-Object -ComObject WScript.Shell).CreateShortcut("$([Environment]::GetFolderPath('Desktop'))\Vello Command.lnk").TargetPath)"
+          "Installed apps: $((Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\* | Where-Object DisplayName -like 'Vello Command*' | ForEach-Object { $_.DisplayName + ' ' + $_.DisplayVersion }) -join ', ')"
+          if ((Test-Path $old) -or -not (Test-Path $new) -or -not $run) { exit 1 }
+          Stop-Process -Name 'Vello Command' -Force
+          Start-Process "$env:LOCALAPPDATA\Vello Command\uninstall.exe" -ArgumentList '/S' -Wait; Start-Sleep 4
+          "Uninstalls cleanly: $(-not (Test-Path $new))"
+      - name: Install it the way a person would, one click
+        shell: pwsh
         run: |
-          hdiutil attach -nobrowse -mountpoint /tmp/vc release/*.dmg >/dev/null
+          $p = Start-Process (Get-Item release\Vello-Command-Setup.exe).FullName -PassThru
+          if (-not $p.WaitForExit(120000)) { "The installer is waiting for a click"; exit 1 }
+          Start-Sleep 8
+          $run = Get-Process 'Vello Command' -ErrorAction SilentlyContinue; "Opened by itself: $([bool]$run), title: $($run.MainWindowTitle)"
+          if (-not $run) { exit 1 }
+          Stop-Process -Name 'Vello Command' -Force
+          "On disk: $([math]::Round((Get-ChildItem "$env:LOCALAPPDATA\Vello Command" -Recurse | Measure-Object Length -Sum).Sum / 1MB, 1)) MB"
+      - name: Check it against the live site
+        shell: pwsh
+        timeout-minutes: 6
+        run: |
+          $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--remote-debugging-port=9222'
+          $exe = "$env:LOCALAPPDATA\Vello Command\Vello Command.exe"; $hosts = "$env:WINDIR\System32\drivers\etc\hosts"
+          Start-Process $exe; node test/windows.mjs online; $a = $LASTEXITCODE
+          Stop-Process -Name 'Vello Command' -Force; Start-Sleep 4
+          $before = Get-Content $hosts -Raw
+          Add-Content $hosts "`n127.0.0.1 vello-command-ivte.vercel.app"; ipconfig /flushdns | Out-Null
+          Start-Process $exe; node test/windows.mjs offline; $b = $LASTEXITCODE
+          Set-Content $hosts $before; ipconfig /flushdns | Out-Null; Start-Sleep 2
+          node test/windows.mjs back; $c = $LASTEXITCODE
+          Stop-Process -Name 'Vello Command' -Force
+          if ($a -or $b -or $c) { exit 1 }
+      - name: Tell older versions about this one
+        shell: bash
+        run: |
+          cd release; S=$(openssl dgst -sha512 -binary Vello-Command-Setup.exe | base64 -w0); N=$(stat -c %s Vello-Command-Setup.exe)
+          printf 'version: %s\nfiles:\n  - url: Vello-Command-Setup.exe\n    sha512: %s\n    size: %s\npath: Vello-Command-Setup.exe\nsha512: %s\nreleaseDate: '"'%s'"'\n' "$VERSION" "$S" "$N" "$S" "$(date -u +%FT%T.000Z)" > latest.yml; cat latest.yml
+      - uses: actions/upload-artifact@v4
+        with: { name: installer-windows, path: "release/*", if-no-files-found: error }
+
+  mac:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Make the installer
+        run: mac/build.sh "$VERSION"
+      - name: Install it the way a person would, open it, and look at it
+        run: |
+          hdiutil attach -nobrowse -mountpoint /tmp/vc release/Vello-Command.dmg >/dev/null
           cp -R "/tmp/vc/Vello Command.app" /Applications/
           codesign --verify --deep --strict "/Applications/Vello Command.app" && echo "Signature intact"
-          lipo -archs "/Applications/Vello Command.app/Contents/MacOS/Vello Command"
-          open -a "/Applications/Vello Command.app"; sleep 12
+          lipo -archs "/Applications/Vello Command.app/Contents/MacOS/Vello Command"; du -sh "/Applications/Vello Command.app"
+          snap() { screencapture -x -t jpg shot.jpg && sips -Z 1000 -s formatOptions 45 shot.jpg >/dev/null && echo "SHOT $1 $(base64 -i shot.jpg)"; }
+          open -a "/Applications/Vello Command.app"; sleep 14
+          pgrep -fl "Vello Command.app/Contents/MacOS" || exit 1
+          snap login; pkill -f "Vello Command.app/Contents/MacOS"; sleep 2
+          echo "127.0.0.1 vello-command-ivte.vercel.app" | sudo tee -a /etc/hosts >/dev/null; sudo dscacheutil -flushcache; sudo killall -HUP mDNSResponder
+          open -a "/Applications/Vello Command.app"; sleep 8; snap offline
+          sudo sed -i '' '/vello-command-ivte/d' /etc/hosts; sudo dscacheutil -flushcache; sudo killall -HUP mDNSResponder
           pgrep -fl "Vello Command.app/Contents/MacOS" || exit 1
       - uses: actions/upload-artifact@v4
-        with:
-          name: installer-${{ matrix.name }}
-          path: ${{ matrix.file }}
-          if-no-files-found: error
-          retention-days: 90
+        with: { name: installer-mac, path: release/Vello-Command.dmg, if-no-files-found: error }
 
   release:
-    needs: build
+    needs: [windows, mac]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -96,16 +126,12 @@ jobs:
       GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/download-artifact@v4
-        with:
-          pattern: installer-*
-          merge-multiple: true
-          path: files
+        with: { pattern: "installer-*", merge-multiple: true, path: files }
       - name: Put both installers on the Releases page
         run: |
-          TAG="v1.0.${{ github.run_number }}"
-          ls -la files
+          TAG="v$VERSION"; ls -la files
           test -f files/Vello-Command-Setup.exe && test -f files/Vello-Command.dmg && test -f files/latest.yml
           # Stays a draft until every file is up, so the download links never point at a half-finished version.
-          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "Vello Command app 1.0.${{ github.run_number }}" --notes "Windows: Vello-Command-Setup.exe. Mac: Vello-Command.dmg."
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "Vello Command app $VERSION" --notes "Windows: Vello-Command-Setup.exe. Mac: Vello-Command.dmg."
           gh release upload "$TAG" files/* --clobber
           gh release edit "$TAG" --draft=false --latest

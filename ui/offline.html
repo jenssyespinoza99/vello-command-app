@@ -12,7 +12,7 @@
   img { height: 44px; width: auto; }
   h1 { margin: 20px 0 8px; font-size: 20px; font-weight: 600; letter-spacing: -0.01em; }
   p { margin: 0 0 24px; color: #a3a3a3; }
-  button { height: 44px; width: 100%; border: 0; border-radius: 8px; background: #fafafa; color: #171717; font: inherit; font-weight: 500; cursor: pointer; }
+  button { height: 44px; width: 100%; border: 0; border-radius: 8px; background: #d0a553; color: #0f0f0f; font: inherit; font-weight: 500; cursor: pointer; }
   button:focus-visible { outline: 2px solid #a3a3a3; outline-offset: 3px; }
 </style>
 </head>
@@ -24,7 +24,7 @@
   <button type="button" id="again">Try again</button>
 </main>
 <script>
-  // main.js puts the page that failed after the #. It only lets this window go to the Vello Command site.
+  // The app puts the page that failed after the #. It only lets this window go to the Vello Command site.
   function again() { location.replace(decodeURIComponent(location.hash.slice(1)) || "https://vello-command-ivte.vercel.app"); }
   document.getElementById("again").addEventListener("click", again);
   addEventListener("online", again);

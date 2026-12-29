@@ -1,3 +1,5 @@
 node_modules/
 release/
-smoke/
+shots/
+windows/target/
+windows/gen/

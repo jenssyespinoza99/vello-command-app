@@ -1,0 +1,187 @@
+// Vello Command for Windows: its own window around the live site, drawn by the browser engine Windows already has (WebView2).
+// Every site update shows up here by itself. The app holds no keys, passwords or lead data of its own.
+#![windows_subsystem = "windows"]
+
+use base64::Engine;
+use sha2::{Digest, Sha512};
+use std::{io::Read, os::windows::process::CommandExt, process::Command, time::Duration};
+use tauri::webview::{Color, NewWindowResponse, PermissionKind, PermissionResponse};
+use tauri::{AppHandle, Manager, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri_plugin_window_state::StateFlags;
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    ICoreWebView2Settings2, COREWEBVIEW2_WEB_ERROR_STATUS, COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED,
+    COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE,
+};
+use webview2_com::NavigationCompletedEventHandler;
+use windows::core::{w, Interface, BOOL, HSTRING, PWSTR};
+use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_ICONINFORMATION, MB_SETFOREGROUND, MB_YESNO};
+
+const HOST: &str = "vello-command-ivte.vercel.app";
+const SITE: &str = "https://vello-command-ivte.vercel.app/";
+const RELEASE: &str = "https://github.com/jenssyespinoza99/vello-command-app/releases/latest/download"; // where new versions of the app itself come from
+const OFFLINE: &str = "http://tauri.localhost/offline.html";
+
+fn is_site(u: &Url) -> bool {
+    u.scheme() == "https" && u.host_str() == Some(HOST) && u.port().is_none()
+}
+/// The app's own two pages: the start and offline screens.
+fn is_own(u: &Url) -> bool {
+    u.host_str() == Some("tauri.localhost") || u.as_str() == "about:blank"
+}
+fn is_site_file(u: &Url) -> bool {
+    u.scheme() == "blob" && Url::parse(u.path()).is_ok_and(|inner| is_site(&inner))
+}
+/// Other sites, calls and mail go to the computer's own browser and apps. Anything else is refused.
+fn open_outside(u: &Url) {
+    if ["https", "http", "tel", "sms", "mailto", "openphone"].contains(&u.scheme()) {
+        let _ = open::that_detached(u.as_str());
+    }
+}
+
+fn open_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
+    let win = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("start.html".into()))
+        .title("Vello Command")
+        .inner_size(1440.0, 900.0)
+        .min_inner_size(420.0, 600.0)
+        .center()
+        .prevent_overflow()
+        .theme(Some(tauri::Theme::Dark))
+        .background_color(Color(10, 10, 10, 255))
+        .zoom_hotkeys_enabled(true)
+        .disable_drag_drop_handler() // lets people drop files into Vello Chat
+        .on_navigation(|u| {
+            if is_site(u) || is_own(u) || is_site_file(u) {
+                return true;
+            }
+            open_outside(u);
+            false
+        })
+        // Files in Vello Chat and PDFs open in a second window. Other sites open in the browser.
+        .on_new_window(|u, _| {
+            if is_site(&u) || is_site_file(&u) || u.as_str() == "about:blank" {
+                return NewWindowResponse::Allow;
+            }
+            open_outside(&u);
+            NewWindowResponse::Deny
+        })
+        // Only what the site uses.
+        .on_permission_request(|_, kind| match kind {
+            PermissionKind::Microphone | PermissionKind::Notifications | PermissionKind::Autoplay | PermissionKind::AutomaticDownloads => PermissionResponse::Allow,
+            _ => PermissionResponse::Deny,
+        })
+        .build()?;
+    let version = app.package_info().version.to_string();
+    win.with_webview(move |view| {
+        if let Err(e) = unsafe { prepare(view.controller(), &version) } {
+            eprintln!("webview: {e}");
+        }
+    })?;
+    Ok(win)
+}
+
+/// Lets the site recognize the app, shows the offline screen when a page can't be reached, then opens the site.
+unsafe fn prepare(controller: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller, version: &str) -> windows::core::Result<()> {
+    let core = controller.CoreWebView2()?;
+    let settings: ICoreWebView2Settings2 = core.Settings()?.cast()?;
+    let mut agent = PWSTR::null();
+    settings.UserAgent(&mut agent)?;
+    let agent = webview2_com::take_pwstr(agent);
+    settings.SetUserAgent(&HSTRING::from(format!("{agent} VelloCommandApp/{version}")))?;
+
+    let mut token = 0;
+    core.add_NavigationCompleted(
+        &NavigationCompletedEventHandler::create(Box::new(|core, args| {
+            let (Some(core), Some(args)) = (core, args) else { return Ok(()) };
+            let (mut ok, mut why) = (BOOL::default(), COREWEBVIEW2_WEB_ERROR_STATUS::default());
+            args.IsSuccess(&mut ok)?;
+            args.WebErrorStatus(&mut why)?;
+            let no_connection = (COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE.0..=COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED.0).contains(&why.0);
+            if ok.as_bool() || !no_connection {
+                return Ok(());
+            }
+            let mut at = PWSTR::null();
+            core.Source(&mut at)?;
+            let at = webview2_com::take_pwstr(at);
+            let back = Url::parse(&at).ok().filter(is_site).map_or(SITE.to_string(), String::from);
+            let mut page = Url::parse(OFFLINE).expect("own page");
+            page.set_fragment(Some(&back));
+            core.Navigate(&HSTRING::from(page.as_str()))
+        })),
+        &mut token,
+    )?;
+    core.Navigate(&HSTRING::from(SITE))
+}
+
+// ---------- new versions of the app itself (rare: site changes never need one) ----------
+
+fn fetch(name: &str, limit: u64) -> Option<Vec<u8>> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .https_only(true)
+        .timeout_connect(Some(Duration::from_secs(30)))
+        .timeout_global(Some(Duration::from_secs(3 * 60 * 60))) // slow connections still get there
+        .tls_config(ureq::tls::TlsConfig::builder().provider(ureq::tls::TlsProvider::NativeTls).root_certs(ureq::tls::RootCerts::PlatformVerifier).build())
+        .build()
+        .into();
+    let mut out = Vec::new();
+    agent.get(format!("{RELEASE}/{name}")).call().ok()?.into_body().into_reader().take(limit).read_to_end(&mut out).ok()?;
+    Some(out)
+}
+fn number(v: &str) -> Option<[u32; 3]> {
+    let p: Vec<u32> = v.trim().split('.').map(str::parse).collect::<Result<_, _>>().ok()?;
+    p.try_into().ok()
+}
+
+/// Downloads a newer version in the background, checks it arrived whole, and asks before restarting. True once it has asked.
+fn update(app: &AppHandle) -> Option<bool> {
+    let list = String::from_utf8(fetch("latest.yml", 64 * 1024)?).ok()?;
+    let read = |key: &str| list.lines().find_map(|l| l.strip_prefix(key)).map(|v| v.trim().trim_matches(['\'', '"']).to_string());
+    let (version, sum) = (read("version:")?, read("sha512:")?);
+    let now = app.package_info().version.to_string();
+    if number(&version)? <= number(&now)? {
+        return Some(false);
+    }
+    let setup = fetch("Vello-Command-Setup.exe", 400 * 1024 * 1024)?;
+    if base64::engine::general_purpose::STANDARD.encode(Sha512::digest(&setup)) != sum {
+        return None;
+    }
+    let dir = app.path().app_local_data_dir().ok()?.join("update");
+    std::fs::create_dir_all(&dir).ok()?;
+    let file = dir.join("Vello-Command-Setup.exe");
+    std::fs::write(&file, setup).ok()?;
+    let yes = unsafe {
+        MessageBoxW(None, w!("A new version of the app is ready. It takes a few seconds and reopens by itself.\n\nRestart now?"), w!("Vello Command"), MB_YESNO | MB_ICONINFORMATION | MB_SETFOREGROUND)
+    } == IDYES;
+    if yes {
+        const NO_WINDOW: u32 = 0x0800_0000;
+        if Command::new(&file).args(["/S", "/UPDATE", "/R"]).creation_flags(NO_WINDOW).spawn().is_ok() {
+            app.exit(0);
+        }
+    }
+    Some(true)
+}
+
+fn main() {
+    let keep = StateFlags::SIZE | StateFlags::POSITION | StateFlags::MAXIMIZED;
+    tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.unminimize();
+                let _ = w.show();
+                let _ = w.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_window_state::Builder::default().with_state_flags(keep).build())
+        .setup(|app| {
+            open_window(app.handle())?;
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(10));
+                while update(&handle) != Some(true) {
+                    std::thread::sleep(Duration::from_secs(6 * 60 * 60));
+                }
+            });
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .expect("Vello Command could not start");
+}

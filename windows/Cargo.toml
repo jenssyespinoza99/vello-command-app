@@ -1,0 +1,28 @@
+[package]
+name = "vello-command"
+version = "1.1.0"
+description = "Vello Command"
+edition = "2021"
+publish = false
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", default-features = false, features = ["wry", "compression", "common-controls-v6"] }
+tauri-plugin-single-instance = "2"
+tauri-plugin-window-state = "2"
+open = { version = "5", features = ["shellexecute-on-windows"] }
+ureq = { version = "3", default-features = false, features = ["native-tls"] }
+sha2 = "0.10"
+base64 = "0.22"
+webview2-com = "0.39"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+
+# Small first: this is a window around the site, there is nothing here to make faster.
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
