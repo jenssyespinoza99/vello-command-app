@@ -201,10 +201,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigation
     }
     func checkForUpdate() {
         guard !asked else { return }
-        URLSession.shared.dataTask(with: URL(string: "https://api.github.com/repos/\(releases)/releases/latest")!) { data, _, _ in
-            guard let data, let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any], let tag = j["tag_name"] as? String else { return }
+        URLSession.shared.dataTask(with: URL(string: "https://github.com/\(releases)/releases/latest/download/mac-version.txt")!) { data, r, _ in
+            guard let data, (r as? HTTPURLResponse)?.statusCode == 200, let latest = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
             DispatchQueue.main.async {
-                guard !self.asked, self.newer(String(tag.drop { $0 == "v" }), than: appVersion) else { return }
+                guard !self.asked, self.newer(latest, than: appVersion) else { return }
                 self.asked = true
                 // The app isn't signed by Apple yet, so it can't replace itself: offer the download.
                 let a = NSAlert()
